@@ -1,0 +1,11 @@
+!AILv1
+@MEM $1=recipe_api $2=MinIO $3=Celery_Redis $4=redis
+@CTX security:=never_disable_auth+tls_required_for_admin +pin
+@CTX $1[FastAPI|Postgres] := upload->$2:originals->$3:make_thumbnails
+@LOG chose(^$3_acks_late over !FastAPI_BackgroundTasks because lost_40_jobs_on_redeploy) +pin
+@LOG !sync_redis_client(timeout_under_load) -> ^async_redis_pool|reopen_when(dep:redis>=5.0.0)|check(redis_py_supports_asyncio_from_url) +pin
+@LOG !in_process_thumbnails(30s_gateway_timeout) -> ^$3_worker
+@SIG worker.py|make_thumbnails(photo_id:int,key:str)->list[str]|mutates(storage.put_object_bytes)
+@CTX older_note_about_local_disk_cache_for_thumbs
+@CTX newer_decision_keep_thumbs_in_$2_only
+@NEXT ?per_user_upload_rate_limit ?review_redis_reopen_flag

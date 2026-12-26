@@ -53,21 +53,30 @@ RULES
 | `!AILv1` | header, must be the first line | `!AILv1` |
 | `@MEM` | pointer dictionary | `@MEM $1=Auth_Service $2=db.py` |
 | `@CTX`, `@ARCH` | context, topology, data flow | `@ARCH $1 := $2 \| $3` |
-| `@LOG` | negative constraint: rejected path, reason, replacement | `@LOG !sync_ping(timeout) -> ^async_arp` |
+| `@LOG` | hard constraint: rejected path, reason, replacement. Optional `reopen_when` / `check`. Decision form `chose(^X over !Y because Z)` | `@LOG !sync_ping(timeout) -> ^async_arp` |
 | `@SIG` | code signature: file, `~` for async, args, return, mutations | `@SIG $2\|~Repo.save(row:dict)->int\|mutates(self.rows)` |
 | `@NEXT` | open tasks | `@NEXT ?add_rate_limit ?write_tests` |
+| `@ARCHIVE` | compacted entry kept for accounting: `eN` plus the original line | `@ARCHIVE e4 @CTX old_detail` |
 
-Operators: `$N` pointer, `:=` defined as, `->` flow or resolution, `|` slot separator, `!` rejected, `^` locked replacement, `~` async, `?` open task. Lines starting with `#` are comments.
+Operators: `$N` pointer, `:=` defined as, `->` flow or resolution, `|` slot separator, `!` rejected, `^` locked replacement, `~` async, `?` open task. Trailing ` +pin` marks a pinned entry. Lines starting with `#` are comments.
+
+vNext additions stay on the `!AILv1` header so existing snapshots still parse. A classic `@LOG` line is a hard constraint: do not reopen it unless a written `reopen_when` condition is met.
 
 ```ebnf
 ail_document = "!AILv1" , NEWLINE , { section } ;
-section      = mem_sec | ctx_sec | arch_sec | log_sec | sig_sec | next_sec ;
+section      = mem_sec | ctx_sec | arch_sec | log_sec | sig_sec | next_sec | archive_sec ;
 mem_sec      = "@MEM" , { " " , pointer_id , "=" , identifier } , NEWLINE ;
 ctx_sec      = "@CTX" , " " , expr_chain , NEWLINE ;
 arch_sec     = "@ARCH" , " " , expr_chain , NEWLINE ;
-log_sec      = "@LOG" , " " , "!" , identifier , "(" , reason , ")" , " -> " , "^" , expr , NEWLINE ;
-sig_sec      = "@SIG" , " " , file_ref , "|" , [ "~" ] , fn_sig , "->" , type_id , [ "|mutates(" , mut_list , ")" ] , NEWLINE ;
-next_sec     = "@NEXT" , { " ?" , action_expr } , NEWLINE ;
+log_sec      = "@LOG" , " " , ( reject_form | chose_form ) , [ log_suffix ] , [ pin_mark ] , NEWLINE ;
+reject_form  = "!" , identifier , "(" , reason , ")" , " -> " , "^" , expr ;
+chose_form   = "chose(^" , identifier , " over !" , identifier , " because " , reason , ")" ;
+log_suffix   = [ "|reopen_when(" , condition , ")" ] , [ "|check(" , check_expr , ")" ] ;
+sig_sec      = "@SIG" , " " , file_ref , "|" , [ "~" ] , fn_sig , "->" , type_id , [ "|mutates(" , mut_list , ")" ] , [ pin_mark ] , NEWLINE ;
+next_sec     = "@NEXT" , { " ?" , action_expr } , [ pin_mark ] , NEWLINE ;
+archive_sec  = "@ARCHIVE" , " " , entry_id , " " , section , NEWLINE ;
+pin_mark     = " +pin" ;
+entry_id     = "e" , DIGIT , { DIGIT } ;
 expr_chain   = expr , { ( "->" | "|" | ":=" ) , expr } ;
 pointer_id   = "$" , DIGIT , { DIGIT } ;
 identifier   = ( LETTER | DIGIT | "_" | "." | "/" | ":" | "-" )+ ;
@@ -76,7 +85,9 @@ identifier   = ( LETTER | DIGIT | "_" | "." | "/" | ":" | "-" )+ ;
 ## What the tool does
 
 - **Encoder (`pack`)**: redacts secrets first (on by default), turns a Python file into `@SIG` lines, turns fenced Python blocks in a chat log into `@SIG` lines plus a `[CodeBlock_N]` marker, keeps every other non-blank line as `@CTX`, and replaces recurring terms with `$N` pointers when that saves tokens. `@LOG` and `@NEXT` entries are passed in explicitly (`--log`, `--next`); the encoder does not guess which approaches were rejected.
-- **Decoder (`parse`, `hydrate`)**: validates the header and every section, resolves pointers in a single pass, leaves undefined `$N` untouched, and caps input and output size. Prose round-trips exactly (minus blank lines and surrounding whitespace).
+- **Decoder (`parse`, `hydrate`)**: validates the header and every section, resolves pointers in a single pass, leaves undefined `$N` untouched, and caps input and output size. Prose round-trips exactly (minus blank lines and surrounding whitespace). Optional `max_chars` / `max_tokens` budgets keep pinned entries, then newest decisions and active state, and append a `# TRUNCATED` notice listing omitted entry ids.
+- **Compaction (`compact`)**: retain, merge (with `|from:eN,...` lineage) or archive every input entry. If any entry is unaccounted for, or a pinned entry would be rewritten or archived, the slice is rejected.
+- **Lockfile flags (`flag_reopen`)**: reads `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, `requirements*.txt`, `Cargo.lock`, `go.sum` and `composer.lock`. A matching `reopen_when(dep:name>=version)` is flagged for review. The `@LOG` rejection is never deleted.
 - **`@SIG` extractor**: Python `ast` only. Qualified names (`Class.method`, `outer.inner`), typed args, short defaults, `*args`/`**kwargs`, async (`~`), return type (annotated, or `Any`/`None` inferred), and up to five mutations (attribute/subscript assignment, `global`/`nonlocal`, calls such as `.append`, `.write_text`, `.commit`).
 - **Redaction**: GitHub tokens, `sk-` API keys, AWS key IDs, Slack and Google keys, JWTs, bearer tokens, private key blocks, `password=`/`secret:`/`"api_key": "..."` style credentials, emails, IPv6, and all IPv4 addresses (including `10.0.0.0/8` and `100.64.0.0/10`). Full scope and limits in [SECURITY.md](SECURITY.md).
 
@@ -88,7 +99,7 @@ Measured with `python3 benchmarks/run.py` (tiktoken 0.14.0). All inputs are in [
 |---|---|---|---|---|
 | 3-turn architecture session (`architecture_session.md`) | `pack` (automatic) | 1,879 | 1,435 | 23.6% |
 | 3-turn architecture session (`architecture_session.md`) | hand-written (`architecture_session.ail`) | 1,879 | 385 | 79.5% |
-| Python source (`ail_mcp.py`, signatures only) | `pack` (automatic) | 5,895 | 757 | 87.2% |
+| Python source (`ail_mcp.py`, signatures only) | `pack` (automatic) | 12,155 | 1,303 | 89.3% |
 | One-paragraph example (`quick_example.txt`) | `pack` (automatic) | 85 | 98 | -15.3% |
 | One-paragraph example (`quick_example.txt`) | hand-written (`quick_example.ail`) | 85 | 87 | -2.4% |
 
@@ -150,6 +161,9 @@ python3 $S pack -f notes.md \
   --next "fix_sqlite_write_lock" > session.ail     # add negative constraints and tasks
 python3 $S sig -f app.py                           # @SIG lines only
 python3 $S unpack -f session.ail                   # hydrate
+python3 $S unpack -f session.ail --max-chars 4000  # budgeted hydrate
+python3 $S compact -f session.ail --plan plan.json # accountable compaction
+python3 $S flag-reopen -f session.ail --lockfile package-lock.json
 python3 $S pack --no-redact -f notes.md            # disable redaction (not recommended)
 ```
 
@@ -157,7 +171,7 @@ Or install the package from a checkout: `pip install .` gives you the `ail-mcp` 
 
 ### MCP server
 
-Tools: `ail_compress_text`, `ail_extract_code_sigs`, `ail_hydrate_state`, `ail_save_checkpoint` (writes a new `<name>.ail` in the server's working directory only; no directory argument, never overwrites, never follows symlinks). Works with `mcp` 1.x (`FastMCP`) and 2.x (`MCPServer`).
+Tools: `ail_compress_text`, `ail_extract_code_sigs`, `ail_hydrate_state` (optional `max_chars`, `max_tokens`, `entries`), `ail_save_checkpoint` (writes a new `<name>.ail` in the server's working directory only; no directory argument, never overwrites, never follows symlinks), `ail_compact_state`, `ail_flag_reopen_state`. Existing tool names and required arguments are unchanged. Works with `mcp` 1.x (`FastMCP`) and 2.x (`MCPServer`).
 
 ```json
 {
@@ -171,6 +185,14 @@ Tools: `ail_compress_text`, `ail_extract_code_sigs`, `ail_hydrate_state`, `ail_s
 ```
 
 The same block is in [`claude_desktop_config.example.json`](claude_desktop_config.example.json), and in `mcp.example.json` inside the release zip.
+
+## vNext handover fixture
+
+[`tests/fixtures/vnext_handover.ail`](tests/fixtures/vnext_handover.ail) is an invented snapshot for cross-agent handover tests. It includes a pinned security guardrail, a hard `@LOG` rejection, a `reopen_when(dep:redis>=5.0.0)` trigger with a one-line check, and enough extra lines that a tight hydrate budget truncates with an explicit notice.
+
+```bash
+python3 skills/ail-context-compressor/scripts/ail_mcp.py unpack -f tests/fixtures/vnext_handover.ail --max-chars 400
+```
 
 ## Tests
 

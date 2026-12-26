@@ -16,7 +16,8 @@ try:
 except ImportError:
     HAVE_MCP = False
 
-TOOLS = {"ail_compress_text", "ail_extract_code_sigs", "ail_hydrate_state", "ail_save_checkpoint"}
+TOOLS = {"ail_compress_text", "ail_extract_code_sigs", "ail_hydrate_state", "ail_save_checkpoint",
+         "ail_compact_state", "ail_flag_reopen_state"}
 
 
 @contextlib.contextmanager

@@ -4,6 +4,8 @@ All notable changes to this project are listed here. Versions follow semantic ve
 
 ## Unreleased
 
+- vNext (AILv1-compatible): `@LOG` rejections are hard constraints; optional `reopen_when` / `check`; decision form `chose(^X over !Y because Z)`; trailing ` +pin`; `@ARCHIVE` lines; accountable `compact`; lockfile `flag_reopen` that never clears a rejection; hydrate `max_chars` / `max_tokens` budgets with a truncation notice.
+- MCP: `ail_hydrate_state` accepts optional budgets; new tools `ail_compact_state` and `ail_flag_reopen_state`. Existing tools keep their names and required arguments.
 - Docs: prompt-only encoder section in README.
 - Docs: "Why AIL exists" page (origin and design rationale).
 
