@@ -971,6 +971,12 @@ def version_satisfies(current: str, op: str | None, required: str | None) -> boo
     return False
 
 
+def _mcp_lockfile_root() -> Path:
+    """Host-configured lockfile root for MCP. Callers cannot override this."""
+    configured = os.environ.get("AIL_LOCKFILE_ROOT", "").strip()
+    return Path(configured) if configured else Path.cwd()
+
+
 def _resolve_root(root: str | Path | None) -> Path:
     if root is None:
         root = Path.cwd()
@@ -1285,11 +1291,15 @@ def compact_state(ail_block: str, plan: str = "") -> str:
     return out
 
 
-def flag_reopen_state(ail_block: str, lockfiles: str, previous_lockfiles: str = "",
-                      root: str = "") -> str:
-    """Flag @LOG reopen_when dependency triggers from lockfiles. Never clears a rejection."""
+def flag_reopen_state(ail_block: str, lockfiles: str, previous_lockfiles: str = "") -> str:
+    """Flag @LOG reopen_when dependency triggers from lockfiles. Never clears a rejection.
+
+    Lockfile reads are confined to the server working directory, or to
+    AIL_LOCKFILE_ROOT when the host sets that environment variable. The caller
+    cannot choose the root.
+    """
     result = flag_reopen(_strip_telemetry(ail_block), lockfiles, previous_lockfiles or None,
-                         root=root or None)
+                         root=_mcp_lockfile_root())
     if not result["flags"]:
         return "# No reopen_when dependency triggers matched. Rejections unchanged.\n" + result["ail_payload"]
     lines = ["# REVIEW reopen_when flags (rejections were not cleared):"]

@@ -99,7 +99,7 @@ Measured with `python3 benchmarks/run.py` (tiktoken 0.14.0). All inputs are in [
 |---|---|---|---|---|
 | 3-turn architecture session (`architecture_session.md`) | `pack` (automatic) | 1,879 | 1,435 | 23.6% |
 | 3-turn architecture session (`architecture_session.md`) | hand-written (`architecture_session.ail`) | 1,879 | 385 | 79.5% |
-| Python source (`ail_mcp.py`, signatures only) | `pack` (automatic) | 15,142 | 1,623 | 89.3% |
+| Python source (`ail_mcp.py`, signatures only) | `pack` (automatic) | 15,234 | 1,634 | 89.3% |
 | One-paragraph example (`quick_example.txt`) | `pack` (automatic) | 85 | 98 | -15.3% |
 | One-paragraph example (`quick_example.txt`) | hand-written (`quick_example.ail`) | 85 | 87 | -2.4% |
 
@@ -172,7 +172,7 @@ Or install the package from a checkout: `pip install .` gives you the `ail-mcp` 
 
 ### MCP server
 
-Tools: `ail_compress_text`, `ail_extract_code_sigs`, `ail_hydrate_state` (optional `max_chars`, `max_tokens`, `entries`), `ail_save_checkpoint` (writes a new `<name>.ail` in the server's working directory only; no directory argument, never overwrites, never follows symlinks), `ail_compact_state`, `ail_flag_reopen_state`. Existing tool names and required arguments are unchanged. Works with `mcp` 1.x (`FastMCP`) and 2.x (`MCPServer`).
+Tools: `ail_compress_text`, `ail_extract_code_sigs`, `ail_hydrate_state` (optional `max_chars`, `max_tokens`, `entries`), `ail_save_checkpoint` (writes a new `<name>.ail` in the server's working directory only; no directory argument, never overwrites, never follows symlinks), `ail_compact_state`, `ail_flag_reopen_state` (lockfile reads confined to the server working directory or `AIL_LOCKFILE_ROOT`; no caller `root` argument). Existing tool names and required arguments are unchanged. Works with `mcp` 1.x (`FastMCP`) and 2.x (`MCPServer`).
 
 ```json
 {

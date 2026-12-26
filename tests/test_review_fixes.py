@@ -1,4 +1,5 @@
 """Regression tests for the PR #11 review blockers and UX fixes."""
+import inspect
 import json
 import os
 import tempfile
@@ -34,7 +35,12 @@ class FlagReopenSecurityTests(unittest.TestCase):
             blob = json.dumps(result["flags"])
             self.assertNotIn(token, blob)
             self.assertNotIn(secret, blob)
-            text = ail_mcp.flag_reopen_state(payload, str(lock), root=tmp)
+            old = os.getcwd()
+            os.chdir(tmp)
+            try:
+                text = ail_mcp.flag_reopen_state(payload, str(lock))
+            finally:
+                os.chdir(old)
             self.assertNotIn(token, text)
             self.assertNotIn(secret, text)
 
@@ -195,7 +201,12 @@ class UxCliTests(unittest.TestCase):
             result = ail_mcp.flag_reopen(
                 payload, ["package-lock.json", "poetry.lock"], root=tmp)
             self.assertEqual(result["flags"], [])
-            text = ail_mcp.flag_reopen_state(payload, "poetry.lock", root=tmp)
+            old = os.getcwd()
+            os.chdir(tmp)
+            try:
+                text = ail_mcp.flag_reopen_state(payload, "poetry.lock")
+            finally:
+                os.chdir(old)
             self.assertNotIn("None", text)
 
     def test_version_comparator_edges(self):
@@ -216,6 +227,35 @@ class UxCliTests(unittest.TestCase):
             }), encoding="utf-8")
             deps = ail_mcp.parse_lockfile(path, root=tmp)
             self.assertEqual(deps["redis"], "5.1.0")
+
+    def test_mcp_flag_reopen_has_no_caller_root(self):
+        params = inspect.signature(ail_mcp.flag_reopen_state).parameters
+        self.assertEqual(list(params), ["ail_block", "lockfiles", "previous_lockfiles"])
+        self.assertNotIn("root", params)
+
+    def test_mcp_flag_reopen_confines_to_cwd_or_env_root(self):
+        payload = "!AILv1\n@LOG !old(reason) -> ^new|reopen_when(dep:redis>=5.0.0)"
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            (Path(tmp) / "package-lock.json").write_text(json.dumps({
+                "packages": {"node_modules/redis": {"version": "5.1.0"}}
+            }), encoding="utf-8")
+            escaped = Path(outside) / "package-lock.json"
+            escaped.write_text(json.dumps({
+                "packages": {"node_modules/redis": {"version": "9.0.0"}}
+            }), encoding="utf-8")
+            old = os.getcwd()
+            os.chdir(tmp)
+            try:
+                inside = ail_mcp.flag_reopen_state(payload, "package-lock.json")
+                self.assertIn("5.1.0", inside)
+                with self.assertRaises(ValueError):
+                    ail_mcp.flag_reopen_state(payload, str(escaped))
+                os.environ["AIL_LOCKFILE_ROOT"] = outside
+                hosted = ail_mcp.flag_reopen_state(payload, "package-lock.json")
+                self.assertIn("9.0.0", hosted)
+            finally:
+                os.environ.pop("AIL_LOCKFILE_ROOT", None)
+                os.chdir(old)
 
     def test_compact_state_round_trips_through_hydrate_state(self):
         payload = "!AILv1\n@CTX keep\n@CTX stale\n"

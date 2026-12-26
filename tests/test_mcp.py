@@ -78,6 +78,10 @@ class McpServerTests(unittest.TestCase):
         schema = save.input_schema if hasattr(save, "input_schema") else save.inputSchema  # mcp 2.x / 1.x
         save_params = schema["properties"]
         self.assertEqual(set(save_params), {"ail_block", "filename"})
+        flag = tools["ail_flag_reopen_state"]
+        flag_schema = flag.input_schema if hasattr(flag, "input_schema") else flag.inputSchema
+        self.assertEqual(set(flag_schema["properties"]), {"ail_block", "lockfiles", "previous_lockfiles"})
+        self.assertNotIn("root", flag_schema["properties"])
 
     def test_stdio_round_trip(self):
         from mcp import ClientSession, StdioServerParameters
