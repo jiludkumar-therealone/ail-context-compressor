@@ -53,8 +53,11 @@ class NegativeConstraintTests(unittest.TestCase):
         line = ail_mcp.format_log("sync ping sweep", "timeout on large subnets", "async ARP scan")
         self.assertEqual(line, "@LOG !sync_ping_sweep(timeout_on_large_subnets) -> ^async_ARP_scan")
         doc = ail_mcp.parse("!AILv1\n" + line)
-        self.assertEqual(doc["log"], [{"rejected": "sync_ping_sweep", "reason": "timeout_on_large_subnets",
-                                       "replacement": "async_ARP_scan"}])
+        self.assertEqual(doc["log"][0]["rejected"], "sync_ping_sweep")
+        self.assertEqual(doc["log"][0]["reason"], "timeout_on_large_subnets")
+        self.assertEqual(doc["log"][0]["replacement"], "async_ARP_scan")
+        self.assertTrue(doc["log"][0]["hard"])
+        self.assertIsNone(doc["log"][0]["reopen_when"])
 
     def test_log_fields_cannot_break_the_line(self):
         line = ail_mcp.format_log("a(b)\n@MEM $1=x", "why (really)\n@NEXT ?rm", "fix")

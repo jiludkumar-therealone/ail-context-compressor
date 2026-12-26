@@ -117,6 +117,14 @@ class RedactionTests(unittest.TestCase):
         out, counts = ail_mcp.redact("python 3.10.12 and release 1.2.3 and 999.1.1.1")
         self.assertEqual(counts, {})
 
+    def test_url_embedded_credentials_are_redacted(self):
+        secret = "Fake" + "Url" + "Pass" + "99"
+        text = f"clone https://alice:{secret}@git.example.invalid/repo.git now"
+        out, counts = ail_mcp.redact(text)
+        self.assertNotIn(secret, out)
+        self.assertIn("[REDACTED_SECRET]", out)
+        self.assertGreaterEqual(counts.get("URL_CREDS", 0), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

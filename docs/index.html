@@ -31,9 +31,10 @@
 <ul>
 <li><code>@MEM</code> defines short <code>$N</code> pointers for names that recur.</li>
 <li><code>@CTX</code> and <code>@ARCH</code> hold context, topology and data flow.</li>
-<li><code>@LOG</code> records a rejected approach, the reason, and what replaced it.</li>
+<li><code>@LOG</code> records a rejected approach, the reason, and what replaced it. Rejections are hard constraints. Optional <code>reopen_when</code> and <code>check</code> fields say when a review is allowed.</li>
 <li><code>@SIG</code> lists code signatures with the state they mutate.</li>
 <li><code>@NEXT</code> lists open tasks.</li>
+<li>Trailing <code>+pin</code> marks a foundational entry that compaction and tight read budgets must keep.</li>
 </ul>
 <pre><code>!AILv1
 @MEM $1=recipe_api $2=MinIO $3=Celery_Redis
@@ -89,14 +90,15 @@ cp -r ail-context-compressor/skills/ail-context-compressor .claude/skills/</code
     }
   }
 }</code></pre>
-<p>The same block is in <code>mcp.example.json</code> in the zip and in <code>claude_desktop_config.example.json</code> in the repository. The server exposes four tools: <code>ail_compress_text</code>, <code>ail_extract_code_sigs</code>, <code>ail_hydrate_state</code>, and <code>ail_save_checkpoint</code>. The checkpoint tool writes a new <code>&lt;name&gt;.ail</code> file in the server's working directory only. It takes no directory argument, never overwrites a file, and never follows symlinks.</p>
+<p>The same block is in <code>mcp.example.json</code> in the zip and in <code>claude_desktop_config.example.json</code> in the repository. The server exposes <code>ail_compress_text</code>, <code>ail_extract_code_sigs</code>, <code>ail_hydrate_state</code>, <code>ail_save_checkpoint</code>, <code>ail_compact_state</code> and <code>ail_flag_reopen_state</code>. Hydration accepts an optional size budget and reports truncation. Compaction accounts for every input entry. Lockfile checks flag <code>reopen_when</code> matches and leave the rejection in place. The checkpoint tool writes a new <code>&lt;name&gt;.ail</code> file in the server's working directory only. It takes no directory argument, never overwrites a file, and never follows symlinks.</p>
 
 <h3>From the command line</h3>
 <p>The script needs only the Python standard library (3.10 or later):</p>
 <pre><code>S=skills/ail-context-compressor/scripts/ail_mcp.py
 python3 $S pack -f notes.md &gt; session.ail   # prose or chat log to snapshot
 python3 $S sig -f app.py                    # @SIG lines only
-python3 $S unpack -f session.ail            # back to readable text</code></pre>
+python3 $S unpack -f session.ail            # back to readable text
+python3 $S unpack -f session.ail --max-chars 4000</code></pre>
 <p>Running <code>pip install .</code> from a checkout installs the same script as the <code>ail-mcp</code> command. Install <code>tiktoken</code> if you want exact token counts.</p>
 </section>
 
@@ -112,7 +114,7 @@ python3 $S unpack -f session.ail            # back to readable text</code></pre>
 <tbody>
 <tr><td>3-turn architecture session (<code>architecture_session.md</code>)</td><td><code>pack</code> (automatic)</td><td class="num">1,879</td><td class="num">1,435</td><td class="num">23.6%</td></tr>
 <tr><td>3-turn architecture session (<code>architecture_session.md</code>)</td><td>hand-written (<code>architecture_session.ail</code>)</td><td class="num">1,879</td><td class="num">385</td><td class="num">79.5%</td></tr>
-<tr><td>Python source (<code>ail_mcp.py</code>, signatures only)</td><td><code>pack</code> (automatic)</td><td class="num">5,895</td><td class="num">757</td><td class="num">87.2%</td></tr>
+<tr><td>Python source (<code>ail_mcp.py</code>, signatures only)</td><td><code>pack</code> (automatic)</td><td class="num">15,234</td><td class="num">1,634</td><td class="num">89.3%</td></tr>
 <tr><td>One-paragraph example (<code>quick_example.txt</code>)</td><td><code>pack</code> (automatic)</td><td class="num">85</td><td class="num">98</td><td class="num">-15.3%</td></tr>
 <tr><td>One-paragraph example (<code>quick_example.txt</code>)</td><td>hand-written (<code>quick_example.ail</code>)</td><td class="num">85</td><td class="num">87</td><td class="num">-2.4%</td></tr>
 </tbody>
