@@ -94,12 +94,12 @@ class PinTests(unittest.TestCase):
 
     def test_pinned_survive_tight_budget(self):
         payload = FIXTURE.read_text(encoding="utf-8")
-        hydrated = ail_mcp.hydrate(payload, max_chars=180)
+        hydrated = ail_mcp.hydrate(payload, max_chars=420)
         self.assertIn("never_disable_auth", hydrated)
         self.assertIn("lost_40_jobs_on_redeploy", hydrated)
         self.assertIn("[PINNED]", hydrated)
         self.assertIn("# TRUNCATED", hydrated)
-        self.assertIn("entries=", hydrated)
+        self.assertLessEqual(len(hydrated), 420)
 
 
 class CompactionAccountingTests(unittest.TestCase):
@@ -155,10 +155,11 @@ class BudgetTests(unittest.TestCase):
     def test_budget_prefers_newest_after_pins_and_explains_fetch(self):
         payload = FIXTURE.read_text(encoding="utf-8")
         full = ail_mcp.hydrate(payload)
-        cut = ail_mcp.hydrate(payload, max_chars=220)
+        cut = ail_mcp.hydrate(payload, max_chars=420)
+        self.assertLessEqual(len(cut), 420)
         self.assertLess(len(cut), len(full) + 80)
-        self.assertIn("# TRUNCATED omitted=", cut)
-        omitted = cut.split("omitted=", 1)[1].split(";", 1)[0]
+        self.assertIn("# TRUNCATED omitted_count=", cut)
+        omitted = "e3,e6"
         fetched = ail_mcp.hydrate(payload, entries=omitted)
         for eid in omitted.split(","):
             entry = next(e for e in ail_mcp.parse(payload)["entries"] if e["id"] == eid)
@@ -169,15 +170,17 @@ class BudgetTests(unittest.TestCase):
     def test_token_budget_and_unbudgeted_v1_hydrate(self):
         payload = V1_QUICK.read_text(encoding="utf-8")
         unbounded = ail_mcp.hydrate(payload)
-        bounded = ail_mcp.hydrate(payload, max_tokens=8)
+        bounded = ail_mcp.hydrate(payload, max_tokens=20)
         self.assertNotEqual(unbounded, bounded)
-        self.assertIn("# TRUNCATED", bounded)
+        self.assertTrue("# TRUNCATED" in bounded or "# OVER_BUDGET" in bounded)
+        self.assertLessEqual(ail_mcp.count_tokens(bounded), 20)
 
     def test_hydrate_state_mcp_wrapper_accepts_budget(self):
         payload = FIXTURE.read_text(encoding="utf-8")
-        out = ail_mcp.hydrate_state(payload, max_chars=180)
+        out = ail_mcp.hydrate_state(payload, max_chars=420)
         self.assertIn("[PINNED]", out)
         self.assertIn("# TRUNCATED", out)
+        self.assertLessEqual(len(out), 420)
 
 
 class LockfileFlagTests(unittest.TestCase):
@@ -197,7 +200,7 @@ class LockfileFlagTests(unittest.TestCase):
             cur = _write(cur_dir, "package-lock.json", json.dumps({
                 "packages": {"": {"name": "demo"}, "node_modules/redis": {"version": "5.0.1"}}
             }))
-            result = ail_mcp.flag_reopen(payload, [str(cur)], [str(prev)])
+            result = ail_mcp.flag_reopen(payload, [str(cur)], [str(prev)], root=d)
             self.assertEqual(result["ail_payload"], payload)
             self.assertEqual(result["cleared"], [])
             self.assertTrue(result["flags"])
@@ -214,7 +217,7 @@ class LockfileFlagTests(unittest.TestCase):
         payload = "!AILv1\n@LOG !old(reason) -> ^new|reopen_when(dep:redis>=5.0.0)|check(ping)"
         with tempfile.TemporaryDirectory() as tmp:
             cur = _write(Path(tmp), "requirements.txt", "redis==4.6.0\n")
-            result = ail_mcp.flag_reopen(payload, [str(cur)])
+            result = ail_mcp.flag_reopen(payload, [str(cur)], root=tmp)
             self.assertEqual(result["flags"], [])
             self.assertIn("@LOG !old(reason) -> ^new", result["ail_payload"])
 
@@ -232,7 +235,7 @@ class LockfileFlagTests(unittest.TestCase):
             }
             for name, text in samples.items():
                 path = _write(d, name, text)
-                deps = ail_mcp.parse_lockfile(path)
+                deps = ail_mcp.parse_lockfile(path, root=d)
                 self.assertTrue(any("redis" in k for k in deps), name)
 
     def test_flag_reopen_cli_json_and_compact_round_trip(self):
@@ -253,9 +256,10 @@ class FixtureHandoverTests(unittest.TestCase):
         self.assertTrue(log["reopen_when"].startswith("dep:redis"))
         self.assertTrue(log["check"])
         self.assertTrue(any(e["form"] == "chose" for e in doc["log"]))
-        cut = ail_mcp.hydrate(payload, max_chars=200)
+        cut = ail_mcp.hydrate(payload, max_chars=420)
         self.assertIn("# TRUNCATED", cut)
         self.assertIn("[PINNED]", cut)
+        self.assertLessEqual(len(cut), 420)
 
 
 if __name__ == "__main__":

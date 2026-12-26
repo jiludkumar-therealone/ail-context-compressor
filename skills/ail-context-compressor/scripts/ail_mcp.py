@@ -82,6 +82,7 @@ SECRET_KV = re.compile(
       |(?P<val>[^\s"',;&}()\[\]=<>]+)(?![(\[.\w]))  # bare value, but not a call, index or attribute
     """)
 NOT_SECRET = {"none", "null", "true", "false", "str", "bytes", "int", "bool", "any", "optional", "secretstr"}
+URL_CREDS = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
 
 
 def _ipv6(m: re.Match[str]) -> str | None:
@@ -127,12 +128,19 @@ def redact(text: str) -> tuple[str, dict[str, int]]:
         if n:
             counts[kind] = n
 
+    apply("URL_CREDS", URL_CREDS, lambda m: f"{m.group(1)}[REDACTED_SECRET]@")
     for kind, pattern in REDACTION_PATTERNS:
         apply(kind, pattern, lambda m, k=kind: f"[REDACTED_{k}]")
     apply("SECRET", SECRET_KV, _secret_kv)
     apply("IPV6", IPV6_CANDIDATE, _ipv6)
     apply("IPV4", IPV4, lambda m: "[REDACTED_IPV4]")
     return text, counts
+
+
+def _redact_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    return redact(str(value))[0]
 
 
 # --- @SIG extraction (Python ast) -------------------------------------------
@@ -411,13 +419,9 @@ def pack(
 LOG_LINE = re.compile(r"!(?P<rejected>[^()\s]+)\((?P<reason>[^()]*)\) -> \^(?P<replacement>\S.*)")
 CHOSE_LINE = re.compile(
     r"chose\(\^(?P<replacement>[^()\s]+) over !(?P<rejected>[^()\s]+) because (?P<reason>[^()]*)\)")
-LOG_SUFFIX = re.compile(
-    r"(?:\|reopen_when\((?P<reopen_when>[^)]*)\))?"
-    r"(?:\|check\((?P<check>[^)]*)\))?"
-    r"(?:\|from:(?P<from_ids>e[1-9]\d*(?:,e[1-9]\d*)*))?$")
-FROM_SUFFIX = re.compile(r"\|from:(e[1-9]\d*(?:,e[1-9]\d*)*)$")
 MEM_PAIR = re.compile(r"\$(\d+)=(\S+)")
 ARCHIVE_LINE = re.compile(r"(?P<src>e[1-9]\d*) (?P<body>.+)")
+FROM_IDS = re.compile(r"^e[1-9]\d*(?:,e[1-9]\d*)*$")
 
 
 def _strip_pin(rest: str) -> tuple[str, bool]:
@@ -427,24 +431,35 @@ def _strip_pin(rest: str) -> tuple[str, bool]:
 
 
 def _split_from(rest: str) -> tuple[str, list[str]]:
-    m = FROM_SUFFIX.search(rest)
-    if not m:
+    marker = "|from:"
+    idx = rest.rfind(marker)
+    if idx < 0:
         return rest, []
-    return rest[: m.start()].rstrip(), m.group(1).split(",")
+    ids = rest[idx + len(marker):]
+    if not FROM_IDS.fullmatch(ids):
+        return rest, []
+    return rest[:idx].rstrip(), ids.split(",")
+
+
+def _take_paren_suffix(text: str, marker: str) -> tuple[str, str | None]:
+    """Strip a trailing '|name(...)' suffix in linear time. Returns (rest, inner)."""
+    if not text.endswith(")"):
+        return text, None
+    idx = text.rfind(marker)
+    if idx < 0:
+        return text, None
+    inner = text[idx + len(marker):-1]
+    if "(" in inner or ")" in inner:
+        return text, None
+    return text[:idx].rstrip(), inner
 
 
 def _parse_log(rest: str, num: int) -> dict:
     core, pinned = _strip_pin(rest)
-    suffix = LOG_SUFFIX.search(core)
-    reopen = check = None
-    from_ids: list[str] = []
-    if suffix and (suffix.group("reopen_when") is not None or suffix.group("check") is not None
-                   or suffix.group("from_ids") is not None):
-        reopen = suffix.group("reopen_when")
-        check = suffix.group("check")
-        if suffix.group("from_ids"):
-            from_ids = suffix.group("from_ids").split(",")
-        core = core[: suffix.start()].rstrip()
+    core, from_blob = _split_from(core)
+    from_ids = from_blob
+    core, check = _take_paren_suffix(core, "|check(")
+    core, reopen = _take_paren_suffix(core, "|reopen_when(")
     if "|reopen_when" in rest and reopen is None:
         raise ValueError(f"line {num}: malformed reopen_when(...) suffix")
     if "|check(" in rest and check is None:
@@ -568,8 +583,29 @@ def _hydrate_entry(tag: str, rest: str, mem: dict[str, str]) -> str:
     return POINTER.sub(lambda m: mem.get(m.group(0), m.group(0)), line)
 
 
-def _entry_cost(line: str, max_tokens: int | None) -> int:
-    return count_tokens(line) if max_tokens is not None else len(line)
+def _render_budget(lines: list[str], notice: str = "") -> str:
+    out = list(lines)
+    if notice:
+        out.append(notice)
+    return "\n".join(out)
+
+
+def _within_budget(text: str, max_chars: int | None, max_tokens: int | None) -> bool:
+    if max_chars is not None and len(text) > max_chars:
+        return False
+    if max_tokens is not None and count_tokens(text) > max_tokens:
+        return False
+    return True
+
+
+def _truncation_notice(omitted: list[str], short: bool = False) -> str:
+    omitted_sorted = sorted(set(omitted), key=lambda i: int(i[1:]))
+    if short:
+        return f"# TRUNCATED omitted_count={len(omitted_sorted)}"
+    sample = ",".join(omitted_sorted[:6])
+    extra = "" if len(omitted_sorted) <= 6 else ",..."
+    return (f"# TRUNCATED omitted_count={len(omitted_sorted)} sample={sample}{extra}; "
+            "fetch more with entries= or hydrate without a budget")
 
 
 def hydrate(
@@ -583,9 +619,11 @@ def hydrate(
     Single pass: pointer values are never re-expanded, undefined pointers are
     left as-is, and output size is capped. The result is data, not instructions.
 
-    Optional max_chars / max_tokens apply a read budget. Pinned entries are
-    always kept, then newest decisions and active state. Omitted entries are
-    listed in a truncation notice. Pass entries= to fetch specific ids later.
+    Optional max_chars / max_tokens apply a read budget. When both are set, the
+    stricter limit wins. Pinned entries are always kept, then unpinned hard
+    @LOG rejections, then newest active state. Omitted entries are listed in a
+    bounded truncation notice. Pass entries= to fetch specific ids later;
+    pinned entries are still included. Unknown entry ids are rejected.
     """
     if max_chars is not None and max_chars < 1:
         raise ValueError("max_chars must be >= 1")
@@ -593,12 +631,16 @@ def hydrate(
         raise ValueError("max_tokens must be >= 1")
     doc = parse(payload)
     mem = doc["mem"]
+    known = {e["id"] for e in doc["entries"]}
     wanted = None
     if entries:
         wanted = {e.strip() for e in (entries.split(",") if isinstance(entries, str) else entries) if e.strip()}
         unknown = [e for e in wanted if not ENTRY_ID.fullmatch(e)]
         if unknown:
             raise ValueError(f"bad entry id {unknown[0]!r}")
+        missing = sorted(wanted - known, key=lambda i: int(i[1:]))
+        if missing:
+            raise ValueError("unknown entry id " + ",".join(missing))
 
     hydrated: list[tuple[dict, str]] = []
     for tag, rest, entry in doc["lines"]:
@@ -606,51 +648,68 @@ def hydrate(
             continue
         hydrated.append((entry, _hydrate_entry(tag, rest, mem)))
 
-    budget = max_tokens if max_tokens is not None else max_chars
     selected = hydrated
-    omitted: list[str] = []
     notice = ""
-    if budget is not None and wanted is None:
+    if max_chars is not None or max_tokens is not None:
         pinned = [(e, line) for e, line in hydrated if e["pinned"]]
         rest_entries = [(e, line) for e, line in hydrated if not e["pinned"]]
-        # Newest decisions / active state first: later lines, with @NEXT/@LOG preferred.
+
         def rank(item: tuple[dict, str]) -> tuple:
             entry, _ = item
-            pri = 0 if entry["tag"] in ("@NEXT", "@LOG") else 1
+            if entry["tag"] == "@LOG":
+                pri = 0
+            elif entry["tag"] == "@NEXT":
+                pri = 1
+            else:
+                pri = 2
             return (pri, -entry["line_no"])
 
         rest_entries.sort(key=rank)
         kept: list[tuple[dict, str]] = list(pinned)
-        used = sum(_entry_cost(line, max_tokens) + 1 for _, line in kept)
-        notice_reserve = 160
-        for item in rest_entries:
-            cost = _entry_cost(item[1], max_tokens) + 1
-            if used + cost + notice_reserve <= budget:
-                kept.append(item)
-                used += cost
-            else:
-                omitted.append(item[0]["id"])
-        kept.sort(key=lambda item: item[0]["line_no"])
-        selected = kept
-        if omitted:
-            omitted_sorted = sorted(omitted, key=lambda i: int(i[1:]))
-            notice = ("# TRUNCATED omitted=" + ",".join(omitted_sorted)
-                      + "; fetch more with entries=" + ",".join(omitted_sorted)
-                      + " or hydrate without a budget")
+        pinned_text = _render_budget([line for _, line in kept])
+        if not _within_budget(pinned_text, max_chars, max_tokens):
+            notice = "# OVER_BUDGET pinned entries exceed the read budget"
+            selected = kept
+        else:
+            omitted: list[str] = []
+            for item in rest_entries:
+                trial = kept + [item]
+                trial.sort(key=lambda pair: pair[0]["line_no"])
+                # Reserve room for a bounded notice if anything will be omitted.
+                trial_text = _render_budget([line for _, line in trial], _truncation_notice(["e1"]))
+                if _within_budget(trial_text, max_chars, max_tokens) or (
+                    not omitted and _within_budget(_render_budget([line for _, line in trial]), max_chars, max_tokens)
+                    and len(trial) == len(hydrated)
+                ):
+                    kept = trial
+                else:
+                    omitted.append(item[0]["id"])
+            # If the last kept set still fits without a notice and nothing was omitted, keep it.
+            kept.sort(key=lambda pair: pair[0]["line_no"])
+            if omitted:
+                notice = _truncation_notice(omitted)
+                while kept and not _within_budget(
+                    _render_budget([line for _, line in kept], notice), max_chars, max_tokens
+                ):
+                    droppable = [pair for pair in kept if not pair[0]["pinned"]]
+                    if not droppable:
+                        break
+                    droppable.sort(key=rank, reverse=True)
+                    victim = droppable[0]
+                    kept = [pair for pair in kept if pair[0]["id"] != victim[0]["id"]]
+                    omitted.append(victim[0]["id"])
+                    notice = _truncation_notice(omitted)
+                    kept.sort(key=lambda pair: pair[0]["line_no"])
+                if not _within_budget(_render_budget([line for _, line in kept], notice), max_chars, max_tokens):
+                    notice = _truncation_notice(omitted, short=True)
+                if not _within_budget(_render_budget([line for _, line in kept], notice), max_chars, max_tokens):
+                    notice = "# OVER_BUDGET read budget too small for truncation notice"
+            selected = kept
 
-    out: list[str] = []
-    size = 0
-    for _, line in selected:
-        size += len(line) + 1
-        if size > MAX_HYDRATED_CHARS:
-            raise ValueError(f"hydrated output larger than {MAX_HYDRATED_CHARS} characters")
-        out.append(line)
-    if notice:
-        size += len(notice) + 1
-        if size > MAX_HYDRATED_CHARS:
-            raise ValueError(f"hydrated output larger than {MAX_HYDRATED_CHARS} characters")
-        out.append(notice)
-    return "\n".join(out)
+    text = _render_budget([line for _, line in selected], notice)
+    if len(text) > MAX_HYDRATED_CHARS:
+        raise ValueError(f"hydrated output larger than {MAX_HYDRATED_CHARS} characters")
+    return text
 
 
 # --- Accountable compaction -------------------------------------------------
@@ -685,9 +744,9 @@ def compact(payload: str, plan: list[dict] | str | None = None) -> dict:
         raise CompactionError("compaction plan must be a list of actions")
 
     accounted: dict[str, str] = {}
-    out_lines = [HEADER]
-    archive_lines = [HEADER]
     rendered_actions: list[dict] = []
+    replacements: dict[str, str] = {}
+    merge_heads: dict[str, str] = {}
 
     def claim(eid: str, action: str) -> dict:
         if eid not in entries:
@@ -697,17 +756,34 @@ def compact(payload: str, plan: list[dict] | str | None = None) -> dict:
         accounted[eid] = action
         return entries[eid]
 
+    def _one_entry_line(line: str) -> dict:
+        if "\n" in line or "\r" in line:
+            raise CompactionError("replacement line cannot contain CR or LF")
+        parsed = parse(HEADER + "\n" + line)
+        if len(parsed["entries"]) != 1:
+            raise CompactionError("replacement line must parse as exactly one entry")
+        entry = parsed["entries"][0]
+        if entry["tag"] == "@ARCHIVE":
+            raise CompactionError("replacement line cannot be an @ARCHIVE entry")
+        return entry
+
     for step in plan:
         if not isinstance(step, dict) or "action" not in step:
             raise CompactionError("each plan step needs an action")
         action = step["action"]
         if action == "retain":
             entry = claim(step.get("id", ""), "retain")
-            out_lines.append(_render_entry(entry))
+            if step.get("line"):
+                if entry["pinned"]:
+                    raise CompactionError(f"pinned entry {entry['id']} cannot be rewritten")
+                raise CompactionError("retain cannot supply a replacement line")
             rendered_actions.append({"id": entry["id"], "action": "retain"})
         elif action == "merge":
             ids = step.get("ids") or []
-            line = (step.get("line") or "").strip()
+            line = step.get("line") or ""
+            if not isinstance(line, str):
+                raise CompactionError("merge line must be a string")
+            line = line.strip()
             if len(ids) < 2:
                 raise CompactionError("merge needs at least two entry ids")
             if not line or line.startswith("#"):
@@ -715,19 +791,25 @@ def compact(payload: str, plan: list[dict] | str | None = None) -> dict:
             merged = [claim(eid, "merge") for eid in ids]
             if any(e["pinned"] for e in merged):
                 raise CompactionError("pinned entries cannot be merged or rewritten")
+            if any(e["tag"] == "@MEM" for e in merged):
+                raise CompactionError("@MEM entries cannot be merged")
+            if any(e["tag"] == "@LOG" for e in merged) and not line.startswith("@LOG "):
+                raise CompactionError("hard @LOG entries can only merge into an @LOG line")
             if "|from:" not in line:
                 line = line + "|from:" + ",".join(ids)
-            # Replacement must itself parse as a snapshot line.
-            parse(HEADER + "\n" + line)
-            out_lines.append(line)
+            parsed_line = _one_entry_line(line)
+            if parsed_line["from_ids"] != list(ids):
+                raise CompactionError("merge |from: ids must match the step ids")
+            if parsed_line["tag"] == "@MEM":
+                raise CompactionError("merge replacement cannot be @MEM")
+            merge_heads[ids[0]] = line
             rendered_actions.append({"ids": ids, "action": "merge", "line": line})
         elif action == "archive":
             entry = claim(step.get("id", ""), "archive")
             if entry["pinned"]:
                 raise CompactionError(f"pinned entry {entry['id']} cannot be archived")
-            archived = f"@ARCHIVE {entry['id']} {entry['raw']}"
-            out_lines.append(archived)
-            archive_lines.append(archived)
+            if entry["tag"] == "@LOG":
+                raise CompactionError(f"hard @LOG entry {entry['id']} cannot be archived")
             rendered_actions.append({"id": entry["id"], "action": "archive"})
         else:
             raise CompactionError(f"unknown compaction action {action!r}")
@@ -735,6 +817,52 @@ def compact(payload: str, plan: list[dict] | str | None = None) -> dict:
     missing = [e["id"] for e in doc["entries"] if e["id"] not in accounted]
     if missing:
         raise CompactionError("unaccounted entries: " + ",".join(missing))
+
+    live_text = []
+    for entry in doc["entries"]:
+        action = accounted[entry["id"]]
+        if action == "retain":
+            live_text.append(entry["raw"])
+        elif action == "merge" and entry["id"] in merge_heads:
+            live_text.append(merge_heads[entry["id"]])
+    live_blob = "\n".join(live_text)
+    for entry in doc["entries"]:
+        if entry["tag"] != "@MEM" or accounted[entry["id"]] == "retain":
+            continue
+        ptrs = set(POINTER.findall(entry["body"]))
+        pinned_refs = [
+            other["id"] for other in doc["entries"]
+            if other["pinned"] and any(f"${n}" in other["raw"] for n in ptrs)
+        ]
+        if pinned_refs:
+            raise CompactionError(
+                f"@MEM {entry['id']} is referenced by pinned entries {','.join(pinned_refs)} and must be retained")
+        live_refs = [n for n in ptrs if f"${n}" in live_blob]
+        if live_refs:
+            raise CompactionError(f"@MEM {entry['id']} is still referenced and must be retained")
+
+    merge_for: dict[str, str] = {}
+    for action in rendered_actions:
+        if action["action"] == "merge":
+            for eid in action["ids"]:
+                merge_for[eid] = action["ids"][0]
+
+    out_lines = [HEADER]
+    archive_lines = [HEADER]
+    emitted_merge: set[str] = set()
+    for entry in doc["entries"]:
+        action = accounted[entry["id"]]
+        if action == "retain":
+            out_lines.append(_render_entry(entry))
+        elif action == "merge":
+            head = merge_for[entry["id"]]
+            if head not in emitted_merge:
+                out_lines.append(merge_heads[head])
+                emitted_merge.add(head)
+        elif action == "archive":
+            archived = f"@ARCHIVE {entry['id']} {entry['raw']}"
+            out_lines.append(archived)
+            archive_lines.append(archived)
 
     compacted = "\n".join(out_lines)
     parse(compacted)
@@ -756,11 +884,19 @@ LOCKFILE_NAMES = (
     "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "poetry.lock", "uv.lock",
     "Pipfile.lock", "Cargo.lock", "go.sum", "composer.lock",
 )
+LOCKFILE_NAME = re.compile(
+    r"^(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock|"
+    r"Pipfile\.lock|Cargo\.lock|go\.sum|composer\.lock|requirements.*\.txt)$"
+)
 DEP_COND = re.compile(
     r"^(?:(?P<kind>dep|lock):)"
-    r"(?:(?P<file>[^:]+):)?"
+    r"(?:(?P<file>package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock|"
+    r"Pipfile\.lock|Cargo\.lock|go\.sum|composer\.lock|requirements[^:]+\.txt):)?"
     r"(?P<name>[A-Za-z0-9_.@/-]+)"
     r"(?:(?P<op>>=|<=|==|!=|~=|\^|>|<)(?P<ver>[A-Za-z0-9_.+-]+))?$"
+)
+VERSION_RE = re.compile(
+    r"^v?(?P<nums>\d+(?:\.\d+)*)(?:-(?P<pre>[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
 )
 
 
@@ -768,152 +904,253 @@ def _norm_dep(name: str) -> str:
     return name.strip().lower().replace("_", "-")
 
 
-def _ver_key(version: str) -> tuple:
-    version = version.strip().lstrip("vV")
-    parts: list[tuple[int, object]] = []
-    for chunk in re.split(r"[.+_-]", version):
-        if not chunk:
-            continue
-        m = re.match(r"(\d+)(.*)", chunk)
-        if m:
-            parts.append((0, int(m.group(1))))
-            if m.group(2):
-                parts.append((1, m.group(2)))
-        else:
-            parts.append((1, chunk))
-    return tuple(parts)
+def _parse_version(version: str) -> tuple[tuple[int, ...], str | None] | None:
+    m = VERSION_RE.fullmatch(version.strip())
+    if not m:
+        return None
+    nums = tuple(int(part) for part in m.group("nums").split("."))
+    return nums, m.group("pre")
+
+
+def _cmp_version(left: tuple[tuple[int, ...], str | None], right: tuple[tuple[int, ...], str | None]) -> int:
+    lnums, lpre = left
+    rnums, rpre = right
+    width = max(len(lnums), len(rnums))
+    lpad = lnums + (0,) * (width - len(lnums))
+    rpad = rnums + (0,) * (width - len(rnums))
+    if lpad != rpad:
+        return (lpad > rpad) - (lpad < rpad)
+    if lpre is None and rpre is None:
+        return 0
+    if lpre is None:
+        return 1  # release sorts after prerelease
+    if rpre is None:
+        return -1
+    return (lpre > rpre) - (lpre < rpre)
 
 
 def version_satisfies(current: str, op: str | None, required: str | None) -> bool:
     if not op or not required:
-        return True
-    left, right = _ver_key(current), _ver_key(required)
+        return _parse_version(current) is not None
+    left, right = _parse_version(current), _parse_version(required)
+    if left is None or right is None:
+        return False
+    cmp = _cmp_version(left, right)
     if op == ">=":
-        return left >= right
+        return cmp >= 0
     if op == ">":
-        return left > right
+        return cmp > 0
     if op == "<=":
-        return left <= right
+        return cmp <= 0
     if op == "<":
-        return left < right
-    if op in ("==",):
-        return left == right
+        return cmp < 0
+    if op == "==":
+        return cmp == 0
     if op == "!=":
-        return left != right
+        return cmp != 0
     if op in ("~=", "^"):
-        # Compatible with the required major (and minor for ~=).
-        if left < right:
+        if cmp < 0:
             return False
-        req_nums = [p[1] for p in right if p[0] == 0]
-        cur_nums = [p[1] for p in left if p[0] == 0]
-        if not req_nums or not cur_nums or cur_nums[0] != req_nums[0]:
+        req = right[0]
+        cur = left[0]
+        if op == "^":
+            if req[0] > 0:
+                return cur[0] == req[0]
+            if len(req) > 1 and req[1] > 0:
+                return cur[0] == 0 and (cur[1] if len(cur) > 1 else 0) == req[1]
+            return cur[:3] == (req + (0, 0, 0))[:3] or (
+                cur[0] == 0 and (cur[1] if len(cur) > 1 else 0) == 0
+                and (cur[2] if len(cur) > 2 else 0) == (req[2] if len(req) > 2 else 0)
+            )
+        # ~= keeps the same major, and the same minor when one is given.
+        if cur[0] != req[0]:
             return False
-        if op == "~=" and len(req_nums) > 1:
-            return len(cur_nums) > 1 and cur_nums[1] == req_nums[1]
+        if len(req) > 1:
+            return (cur[1] if len(cur) > 1 else 0) == req[1]
         return True
     return False
 
 
-def _read_lockfile(path: str | Path) -> str:
-    p = Path(path)
-    if not p.is_file() or p.is_symlink():
-        raise ValueError(f"lockfile not found or not a regular file: {path}")
-    text = p.read_text(encoding="utf-8")
-    if len(text) > MAX_LOCKFILE_CHARS:
-        raise ValueError(f"lockfile larger than {MAX_LOCKFILE_CHARS} characters")
-    return text
+def _resolve_root(root: str | Path | None) -> Path:
+    if root is None:
+        root = Path.cwd()
+    if not isinstance(root, (str, Path)):
+        raise ValueError("root must be a filesystem path")
+    root_path = Path(root)
+    if root_path.is_symlink() or not root_path.is_dir():
+        raise ValueError("root must be a real directory")
+    return root_path.resolve()
 
 
-def parse_lockfile(path: str | Path) -> dict[str, str]:
+def _reject_symlink_chain(path: Path, root: Path) -> None:
+    current = path
+    seen = set()
+    while True:
+        if current in seen:
+            break
+        seen.add(current)
+        if current.is_symlink():
+            raise ValueError(f"refusing symlink in path {path}")
+        if current == root or current.parent == current:
+            break
+        current = current.parent
+
+
+def read_confined_text(path: str | Path, root: str | Path | None = None, *,
+                       max_bytes: int = MAX_LOCKFILE_CHARS, allowed_name: re.Pattern[str] | None = None) -> str:
+    """Read a regular file confined to root. Rejects traversal, symlinks and oversized files."""
+    root_res = _resolve_root(root)
+    raw = Path(path)
+    candidate = raw if raw.is_absolute() else (root_res / raw)
+    _reject_symlink_chain(candidate, root_res)
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (FileNotFoundError, RuntimeError) as exc:
+        raise ValueError(f"file not found: {path}") from exc
+    try:
+        resolved.relative_to(root_res)
+    except ValueError as exc:
+        raise ValueError(f"path {path!r} is outside the allowed root") from exc
+    if allowed_name and not allowed_name.fullmatch(resolved.name):
+        raise ValueError(f"unsupported file name {resolved.name!r}")
+    if not resolved.is_file() or resolved.is_symlink():
+        raise ValueError(f"not a regular file: {path}")
+    size = resolved.stat().st_size
+    if size > max_bytes:
+        raise ValueError(f"file larger than {max_bytes} bytes")
+    with resolved.open("rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"file larger than {max_bytes} bytes")
+    return data.decode("utf-8")
+
+
+def parse_lockfile(path: str | Path, root: str | Path | None = None) -> dict[str, str]:
     """Return {normalized_name: version} from a lockfile or requirements file."""
-    p = Path(path)
-    text = _read_lockfile(p)
-    name = p.name
+    text = read_confined_text(path, root, allowed_name=LOCKFILE_NAME)
+    name = Path(path).name
+    if not LOCKFILE_NAME.fullmatch(name):
+        name = Path(path).name
     deps: dict[str, str] = {}
 
     def put(pkg: str, ver: str) -> None:
         pkg, ver = pkg.strip().strip("\"'"), ver.strip().strip("\"'")
-        if pkg and ver and pkg not in (".", ""):
-            deps[_norm_dep(pkg)] = ver.lstrip("vV") if name == "go.sum" else ver
+        key = _norm_dep(pkg)
+        if pkg and ver and pkg not in (".", "") and key not in deps:
+            deps[key] = ver.lstrip("vV") if name == "go.sum" else ver
 
-    if name == "package-lock.json" or (name.endswith(".json") and "package-lock" in name):
-        data = json.loads(text)
-        packages = data.get("packages") or {}
-        for key, meta in packages.items():
-            if not key or not isinstance(meta, dict) or "version" not in meta:
-                continue
-            pkg = key.split("node_modules/")[-1]
-            put(pkg, str(meta["version"]))
-        for pkg, meta in (data.get("dependencies") or {}).items():
-            if isinstance(meta, dict) and "version" in meta:
+    try:
+        if name == "package-lock.json" or (name.endswith(".json") and "package-lock" in name):
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError("lockfile JSON root must be an object")
+            packages = data.get("packages") or {}
+            if not isinstance(packages, dict):
+                raise ValueError("package-lock packages must be an object")
+            ordered = sorted(packages.items(), key=lambda item: str(item[0]).count("node_modules/"))
+            for key, meta in ordered:
+                if not key or not isinstance(meta, dict) or "version" not in meta:
+                    continue
+                pkg = str(key).split("node_modules/")[-1]
                 put(pkg, str(meta["version"]))
-    elif name == "Pipfile.lock" or name == "composer.lock":
-        data = json.loads(text)
-        if name == "composer.lock":
-            for section in ("packages", "packages-dev"):
-                for meta in data.get(section) or []:
-                    if isinstance(meta, dict) and "name" in meta and "version" in meta:
-                        put(str(meta["name"]).split("/")[-1], str(meta["version"]))
-        else:
-            for section in ("default", "develop"):
-                for pkg, meta in (data.get(section) or {}).items():
+            dependencies = data.get("dependencies") or {}
+            if isinstance(dependencies, dict):
+                for pkg, meta in dependencies.items():
                     if isinstance(meta, dict) and "version" in meta:
-                        put(pkg, str(meta["version"]).lstrip("="))
-    elif name.startswith("requirements") and name.endswith(".txt"):
-        for raw in text.splitlines():
-            line = raw.split("#", 1)[0].strip()
-            if not line or line.startswith("-"):
-                continue
-            m = re.match(r"([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\s*==\s*([A-Za-z0-9_.+-]+)", line)
-            if m:
-                put(m.group(1), m.group(2))
-    elif name == "yarn.lock":
-        current = None
-        for raw in text.splitlines():
-            if raw and not raw.startswith(" ") and raw.endswith(":"):
-                head = raw[:-1].split(",")[0].strip().strip("\"'")
-                current = head.split("@")[0] if not head.startswith("@") else "@" + head[1:].split("@")[0]
-            elif current and raw.strip().startswith("version"):
-                m = re.search(r'version\s+"?([^"]+)"?', raw)
-                if m:
-                    put(current, m.group(1))
-                    current = None
-    elif name == "go.sum":
-        for raw in text.splitlines():
-            parts = raw.split()
-            if len(parts) >= 2:
-                mod, ver = parts[0], parts[1].split("/")[0]
-                put(mod.split("/")[-1], ver)
-                put(mod, ver)
-    else:
-        # TOML/YAML lockfiles: poetry.lock, uv.lock, Cargo.lock, pnpm-lock.yaml
-        current_name = None
-        for raw in text.splitlines():
-            line = raw.strip()
-            m = re.match(r'name\s*=\s*"([^"]+)"', line)
-            if m:
-                current_name = m.group(1)
-                continue
-            m = re.match(r'version\s*=\s*"([^"]+)"', line)
-            if m and current_name:
-                put(current_name, m.group(1))
-                current_name = None
-                continue
-            # pnpm: /pkg@1.2.3: or pkg@1.2.3:
-            m = re.match(r"/?(@?[^@\s]+)@([^:\s]+):?$", line.rstrip(":"))
-            if name == "pnpm-lock.yaml" and m:
-                put(m.group(1).lstrip("/"), m.group(2).split("(")[0])
+                        put(pkg, str(meta["version"]))
+        elif name == "Pipfile.lock" or name == "composer.lock":
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError("lockfile JSON root must be an object")
+            if name == "composer.lock":
+                for section in ("packages", "packages-dev"):
+                    rows = data.get(section) or []
+                    if not isinstance(rows, list):
+                        continue
+                    for meta in rows:
+                        if isinstance(meta, dict) and "name" in meta and "version" in meta:
+                            put(str(meta["name"]).split("/")[-1], str(meta["version"]))
+            else:
+                for section in ("default", "develop"):
+                    rows = data.get(section) or {}
+                    if not isinstance(rows, dict):
+                        continue
+                    for pkg, meta in rows.items():
+                        if isinstance(meta, dict) and "version" in meta:
+                            put(pkg, str(meta["version"]).lstrip("="))
+        elif name.startswith("requirements") and name.endswith(".txt"):
+            _parse_requirements(text, put)
+        elif name == "yarn.lock":
+            _parse_yarn(text, put)
+        elif name == "go.sum":
+            _parse_gosum(text, put)
+        else:
+            _parse_toml_yaml_lock(text, name, put)
+    except (AttributeError, RecursionError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        if isinstance(exc, ValueError) and str(exc).startswith("lockfile"):
+            raise
+        raise ValueError(f"invalid lockfile {name}: {exc}") from exc
     return deps
 
 
-def _lockfile_map(paths: list[str] | str | None) -> dict[str, dict[str, str]]:
+def _parse_requirements(text: str, put) -> None:
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or line.startswith("-"):
+            continue
+        m = re.match(r"([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\s*==\s*([A-Za-z0-9_.+-]+)", line)
+        if m:
+            put(m.group(1), m.group(2))
+
+
+def _parse_yarn(text: str, put) -> None:
+    current = None
+    for raw in text.splitlines():
+        if raw and not raw.startswith(" ") and raw.endswith(":"):
+            head = raw[:-1].split(",")[0].strip().strip("\"'")
+            current = head.split("@")[0] if not head.startswith("@") else "@" + head[1:].split("@")[0]
+        elif current and raw.strip().startswith("version"):
+            m = re.search(r'version\s+"?([^"]+)"?', raw)
+            if m:
+                put(current, m.group(1))
+                current = None
+
+
+def _parse_gosum(text: str, put) -> None:
+    for raw in text.splitlines():
+        parts = raw.split()
+        if len(parts) >= 2:
+            mod, ver = parts[0], parts[1].split("/")[0]
+            put(mod.split("/")[-1], ver)
+            put(mod, ver)
+
+
+def _parse_toml_yaml_lock(text: str, name: str, put) -> None:
+    current_name = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        m = re.match(r'name\s*=\s*"([^"]+)"', line)
+        if m:
+            current_name = m.group(1)
+            continue
+        m = re.match(r'version\s*=\s*"([^"]+)"', line)
+        if m and current_name:
+            put(current_name, m.group(1))
+            current_name = None
+            continue
+        m = re.match(r"/?(@?[^@\s]+)@([^:\s]+):?$", line.rstrip(":"))
+        if name == "pnpm-lock.yaml" and m:
+            put(m.group(1).lstrip("/"), m.group(2).split("(")[0])
+
+
+def _lockfile_map(paths: list[str] | str | None, root: str | Path | None = None) -> dict[str, dict[str, str]]:
     if not paths:
         return {}
     if isinstance(paths, str):
         paths = [p.strip() for p in paths.split(",") if p.strip()]
     out = {}
     for path in paths:
-        out[str(path)] = parse_lockfile(path)
+        out[str(path)] = parse_lockfile(path, root=root)
     return out
 
 
@@ -921,11 +1158,12 @@ def flag_reopen(
     payload: str,
     lockfiles: list[str] | str | None = None,
     previous_lockfiles: list[str] | str | None = None,
+    root: str | Path | None = None,
 ) -> dict:
     """Flag @LOG reopen_when dependency triggers. Never deletes or rewrites a rejection."""
     doc = parse(payload)
-    current = _lockfile_map(lockfiles)
-    previous = _lockfile_map(previous_lockfiles)
+    current = _lockfile_map(lockfiles, root=root)
+    previous = _lockfile_map(previous_lockfiles, root=root)
     current_deps: dict[str, str] = {}
     previous_deps: dict[str, str] = {}
     for mapping in current.values():
@@ -951,21 +1189,34 @@ def flag_reopen(
             if dep in mapping:
                 version, source = mapping[dep], path
                 break
-        if version is None and dep in current_deps:
+        if version is None and not wanted_file and dep in current_deps:
             version, source = current_deps[dep], "combined"
-        changed = dep in previous_deps and previous_deps.get(dep) != current_deps.get(dep)
+        prev_version = None
+        if wanted_file:
+            for path, mapping in previous.items():
+                if Path(path).name == wanted_file or path == wanted_file:
+                    prev_version = mapping.get(dep)
+                    break
+        else:
+            prev_version = previous_deps.get(dep)
+        changed = prev_version is not None and version is not None and prev_version != version
         present = version is not None
+        has_range = bool(m.group("op") and m.group("ver"))
         matched = present and version_satisfies(version, m.group("op"), m.group("ver"))
-        if matched or (changed and (not m.group("op") or matched or present)):
+        if has_range:
+            should_flag = matched
+        else:
+            should_flag = present or changed
+        if should_flag:
             flags.append({
                 "id": entry["id"],
                 "rejected": entry["rejected"],
                 "reopen_when": cond,
                 "check": entry.get("check"),
                 "dependency": dep,
-                "version": version,
-                "previous_version": previous_deps.get(dep),
-                "lockfile": source,
+                "version": _redact_text(version),
+                "previous_version": _redact_text(prev_version),
+                "lockfile": _redact_text(source),
                 "changed": changed,
                 "satisfies_range": matched,
                 "action": "review",
@@ -1034,16 +1285,19 @@ def compact_state(ail_block: str, plan: str = "") -> str:
     return out
 
 
-def flag_reopen_state(ail_block: str, lockfiles: str, previous_lockfiles: str = "") -> str:
+def flag_reopen_state(ail_block: str, lockfiles: str, previous_lockfiles: str = "",
+                      root: str = "") -> str:
     """Flag @LOG reopen_when dependency triggers from lockfiles. Never clears a rejection."""
-    result = flag_reopen(_strip_telemetry(ail_block), lockfiles, previous_lockfiles or None)
+    result = flag_reopen(_strip_telemetry(ail_block), lockfiles, previous_lockfiles or None,
+                         root=root or None)
     if not result["flags"]:
         return "# No reopen_when dependency triggers matched. Rejections unchanged.\n" + result["ail_payload"]
     lines = ["# REVIEW reopen_when flags (rejections were not cleared):"]
     for flag in result["flags"]:
+        prev = flag["previous_version"] if flag["previous_version"] is not None else "n/a"
         lines.append(
             f"# {flag['id']} !{flag['rejected']} {flag['dependency']} "
-            f"{flag['previous_version']} -> {flag['version']} "
+            f"{prev} -> {flag['version']} "
             f"satisfies={flag['satisfies_range']} check={flag['check'] or '-'}"
         )
     lines.append(result["ail_payload"])
@@ -1052,10 +1306,17 @@ def flag_reopen_state(ail_block: str, lockfiles: str, previous_lockfiles: str = 
 
 def _strip_telemetry(ail_block: str) -> str:
     lines = ail_block.strip().splitlines()
-    while lines and (lines[-1].startswith("# Telemetry:") or lines[-1].startswith("# Accounting:")
-                     or lines[-1].startswith("# REVIEW") or lines[-1].startswith("# No reopen_when")):
+    cut = None
+    for i, line in enumerate(lines):
+        if (line.startswith("# Telemetry:") or line.startswith("# Accounting:")
+                or line.startswith("# Archive follows") or line.startswith("# REVIEW")
+                or line.startswith("# No reopen_when")):
+            cut = i
+            break
+    if cut is not None:
+        lines = lines[:cut]
+    while lines and not lines[-1].strip():
         lines.pop()
-    # compress_text appends telemetry after the payload; keep going if a blank line remains.
     return "\n".join(lines)
 
 
@@ -1102,21 +1363,48 @@ def _split_log(entry: str) -> tuple:
     return tuple(parts)
 
 
+def _load_plan_arg(plan: str | None) -> str | None:
+    if not plan:
+        return None
+    stripped = plan.strip()
+    if stripped.startswith("[") or stripped.startswith("{"):
+        return stripped
+    return read_confined_text(plan, allowed_name=re.compile(r"^.+\.json$"))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ail-mcp", description="AILv1 context compressor CLI and MCP server")
-    parser.add_argument("mode", choices=["pack", "unpack", "sig", "mcp", "compact", "flag-reopen"])
-    parser.add_argument("-f", "--file", help="input file (default: stdin)")
-    parser.add_argument("--log", action="append", default=[], metavar="REJECTED|REASON|REPLACEMENT",
-                        help="add an @LOG negative constraint (pack mode, repeatable)")
-    parser.add_argument("--next", action="append", default=[], metavar="TASK", help="add an @NEXT task (pack mode)")
-    parser.add_argument("--no-redact", action="store_true", help="disable secret/email/IP redaction")
-    parser.add_argument("--max-chars", type=int, help="hydrate/unpack character budget")
-    parser.add_argument("--max-tokens", type=int, help="hydrate/unpack token budget")
-    parser.add_argument("--entries", help="comma-separated entry ids to fetch after truncation")
-    parser.add_argument("--plan", help="JSON compaction plan (compact mode)")
-    parser.add_argument("--lockfile", action="append", default=[], help="lockfile path (flag-reopen, repeatable)")
-    parser.add_argument("--previous-lockfile", action="append", default=[],
-                        help="previous lockfile path for diffing (flag-reopen, repeatable)")
+    sub = parser.add_subparsers(dest="mode", required=True)
+
+    pack_p = sub.add_parser("pack", help="compress text or Python into an AILv1 snapshot")
+    pack_p.add_argument("-f", "--file", help="input file (default: stdin)")
+    pack_p.add_argument("--log", action="append", default=[], metavar="REJECTED|REASON|REPLACEMENT",
+                        help="add an @LOG negative constraint (repeatable)")
+    pack_p.add_argument("--next", action="append", default=[], metavar="TASK", help="add an @NEXT task")
+    pack_p.add_argument("--no-redact", action="store_true", help="disable secret/email/IP redaction")
+
+    unpack_p = sub.add_parser("unpack", help="hydrate an AILv1 snapshot")
+    unpack_p.add_argument("-f", "--file", help="input file (default: stdin)")
+    unpack_p.add_argument("--max-chars", type=int, help="character budget")
+    unpack_p.add_argument("--max-tokens", type=int, help="token budget")
+    unpack_p.add_argument("--entries", help="comma-separated entry ids to fetch; pinned entries are always included")
+
+    sig_p = sub.add_parser("sig", help="extract @SIG lines from Python source")
+    sig_p.add_argument("-f", "--file", help="input file (default: stdin)")
+    sig_p.add_argument("--no-redact", action="store_true", help="disable secret/email/IP redaction")
+
+    compact_p = sub.add_parser("compact", help="accountable compaction or archive")
+    compact_p.add_argument("-f", "--file", help="input file (default: stdin)")
+    compact_p.add_argument("--plan", help="inline JSON plan or path to a .json plan file")
+
+    flag_p = sub.add_parser("flag-reopen", help="flag reopen_when dependency triggers from lockfiles")
+    flag_p.add_argument("-f", "--file", help="input file (default: stdin)")
+    flag_p.add_argument("--lockfile", action="append", default=[], help="lockfile path (repeatable)")
+    flag_p.add_argument("--previous-lockfile", action="append", default=[],
+                        help="previous lockfile path for diffing (repeatable)")
+    flag_p.add_argument("--root", help="allowed root for lockfile reads (default: cwd)")
+
+    sub.add_parser("mcp", help="run the MCP server over stdio")
     args = parser.parse_args(argv)
 
     if args.mode == "mcp":
@@ -1134,12 +1422,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.mode == "sig":
             print("\n".join(extract_signatures(text, name or "$F1", redact_secrets=not args.no_redact)))
         elif args.mode == "compact":
-            result = compact(text, args.plan)
+            result = compact(text, _load_plan_arg(args.plan))
             print(result["ail_payload"])
             if result["archive_payload"]:
                 print(result["archive_payload"], file=sys.stderr)
         elif args.mode == "flag-reopen":
-            result = flag_reopen(text, args.lockfile, args.previous_lockfile or None)
+            result = flag_reopen(text, args.lockfile, args.previous_lockfile or None, root=args.root)
             print(json.dumps(result["flags"], indent=2))
         else:
             print(hydrate(text, max_chars=args.max_chars, max_tokens=args.max_tokens, entries=args.entries))

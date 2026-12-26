@@ -99,7 +99,7 @@ Measured with `python3 benchmarks/run.py` (tiktoken 0.14.0). All inputs are in [
 |---|---|---|---|---|
 | 3-turn architecture session (`architecture_session.md`) | `pack` (automatic) | 1,879 | 1,435 | 23.6% |
 | 3-turn architecture session (`architecture_session.md`) | hand-written (`architecture_session.ail`) | 1,879 | 385 | 79.5% |
-| Python source (`ail_mcp.py`, signatures only) | `pack` (automatic) | 12,155 | 1,303 | 89.3% |
+| Python source (`ail_mcp.py`, signatures only) | `pack` (automatic) | 15,142 | 1,623 | 89.3% |
 | One-paragraph example (`quick_example.txt`) | `pack` (automatic) | 85 | 98 | -15.3% |
 | One-paragraph example (`quick_example.txt`) | hand-written (`quick_example.ail`) | 85 | 87 | -2.4% |
 
@@ -162,7 +162,8 @@ python3 $S pack -f notes.md \
 python3 $S sig -f app.py                           # @SIG lines only
 python3 $S unpack -f session.ail                   # hydrate
 python3 $S unpack -f session.ail --max-chars 4000  # budgeted hydrate
-python3 $S compact -f session.ail --plan plan.json # accountable compaction
+python3 $S compact -f session.ail --plan plan.json # plan file or inline JSON
+python3 $S unpack -f session.ail --entries e3,e6   # pins always included
 python3 $S flag-reopen -f session.ail --lockfile package-lock.json
 python3 $S pack --no-redact -f notes.md            # disable redaction (not recommended)
 ```
@@ -191,7 +192,7 @@ The same block is in [`claude_desktop_config.example.json`](claude_desktop_confi
 [`tests/fixtures/vnext_handover.ail`](tests/fixtures/vnext_handover.ail) is an invented snapshot for cross-agent handover tests. It includes a pinned security guardrail, a hard `@LOG` rejection, a `reopen_when(dep:redis>=5.0.0)` trigger with a one-line check, and enough extra lines that a tight hydrate budget truncates with an explicit notice.
 
 ```bash
-python3 skills/ail-context-compressor/scripts/ail_mcp.py unpack -f tests/fixtures/vnext_handover.ail --max-chars 400
+python3 skills/ail-context-compressor/scripts/ail_mcp.py unpack -f tests/fixtures/vnext_handover.ail --max-chars 420
 ```
 
 ## Tests
